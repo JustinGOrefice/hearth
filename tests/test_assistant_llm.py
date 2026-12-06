@@ -9,6 +9,7 @@ from hearth.llm import (
     REPETITION,
     LemonadeClient,
     LemonadeError,
+    ThinkingFilter,
     ToolCallTextFilter,
     drop_repeated_token,
     flatten_tool_history,
@@ -19,6 +20,7 @@ from hearth.llm import (
     split_thinking,
     strip_leaked_turns,
     strip_tool_call_text,
+    thinks_first,
 )
 
 
@@ -466,6 +468,163 @@ def test_streamed_thinking_then_xml_call_becomes_a_tool_call() -> None:
     assert result.content == ""
     assert result.reasoning == "I should use glob to find the files."
     assert "<function=" not in "".join(shown)
+
+
+def test_thinking_filter_splits_at_a_tag_cut_across_chunks() -> None:
+    thinking_filter = ThinkingFilter(opened=True)
+    pieces = [
+        thinking_filter.feed(p) for p in ("plan <b", "> it\n</thi", "nk>\n\nDone", ".")
+    ]
+    assert "".join(thinking for thinking, _ in pieces) == "plan <b> it\n"
+    assert "".join(answer for _, answer in pieces) == "\n\nDone."
+    assert thinking_filter.flush() == ("", "")
+
+    unfinished = ThinkingFilter(opened=True)
+    assert unfinished.feed("still thinking </th") == ("still thinking ", "")
+    assert unfinished.flush() == ("</th", "")
+
+
+def test_thinking_filter_finds_a_think_tag_at_the_start() -> None:
+    tagged = ThinkingFilter()
+    pieces = [tagged.feed(p) for p in ("\n<thi", "nk>plan", " it</think>Done")]
+    assert pieces == [("", ""), ("plan", ""), (" it", "Done")]
+
+    # Anything else at the start is the answer, and so is a tag further on.
+    plain = ThinkingFilter()
+    assert plain.feed("<") == ("", "")
+    assert plain.feed("b>Bold</b> and <think>") == ("", "<b>Bold</b> and <think>")
+    assert plain.feed("</think>") == ("", "</think>")
+
+    cut_short = ThinkingFilter()
+    assert cut_short.feed("<thi") == ("", "")
+    assert cut_short.flush() == ("", "<thi")
+
+
+def test_a_think_tag_streams_apart_from_the_answer_on_any_model() -> None:
+    body = sse(delta(content="<think>Greet"), delta(content=" them.</think>Hello!"))
+    shown: list[str] = []
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="m", on_text=shown.append, on_reasoning=thoughts.append
+    )
+    assert ("".join(thoughts), "".join(shown)) == ("Greet them.", "Hello!")
+    assert (result.reasoning, result.content) == ("Greet them.", "Hello!")
+
+
+def test_a_think_tag_after_the_thinking_is_left_alone() -> None:
+    assert split_thinking("a</think>b</think>c") == ("a", "b</think>c")
+    # Editing this very file: the tag is in the call's arguments.
+    body = sse(
+        delta(
+            content="Fix the constant.\n</think>\n\n<tool_call>\n<function=edit_file>"
+        ),
+        delta(content="\n<parameter=old_text>\nCLOSE = '</think>'\n</parameter>\n"),
+        delta(content="</function>\n</tool_call>", finish_reason="stop"),
+    )
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_reasoning=thoughts.append
+    )
+    (call,) = result.tool_calls
+    assert call.arguments == {"old_text": "CLOSE = '</think>'"}
+    assert result.reasoning == "".join(thoughts).strip() == "Fix the constant."
+
+
+def test_only_qwen35_on_the_npu_opens_with_thinking() -> None:
+    assert thinks_first("Qwen3.5-4B-NPU")
+    assert not thinks_first("Qwen3.5-4B-GGUF")  # llama.cpp separates it itself
+    assert not thinks_first("Qwen3-4B-Instruct-2507-NPU")
+
+
+def test_qwen35_thinking_streams_apart_from_the_answer() -> None:
+    body = sse(
+        delta(content="The port is in config.toml"),
+        delta(content=".\n</th"),
+        delta(content="ink>\n\nIt listens"),
+        delta(content=" on 8417.", finish_reason="stop"),
+    )
+    shown: list[str] = []
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append, on_reasoning=thoughts.append
+    )
+    assert "".join(thoughts) == "The port is in config.toml.\n"
+    assert "".join(shown) == "\n\nIt listens on 8417."
+    assert result.content == "It listens on 8417."
+    assert result.reasoning == "The port is in config.toml."
+
+
+def test_thinking_that_never_closes_is_the_reply() -> None:
+    # Qwen3.5-4B-NPU sometimes derails before it writes </think>.
+    body = sse(
+        delta(content="Now I'll rename it using edit_file."),
+        delta(content="\nuser\n\nuser\nuser", finish_reason="stop"),
+    )
+    shown: list[str] = []
+    thoughts: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append, on_reasoning=thoughts.append
+    )
+    # It streamed once, as thinking, and the agent gets it as the reply.
+    assert "".join(thoughts).startswith("Now I'll rename it using edit_file.")
+    assert shown == []
+    assert result.content == "Now I'll rename it using edit_file."
+    assert result.reasoning == ""
+
+
+@pytest.mark.parametrize(
+    ("first", "options"),
+    [
+        # The server took the thinking out itself.
+        (delta(reasoning_content="Greet them."), None),
+        # Thinking was turned off for the request.
+        (delta(), {"enable_thinking": False}),
+    ],
+)
+def test_qwen35_reply_without_thinking_streams_as_the_answer(
+    first: dict, options: dict | None
+) -> None:
+    body = sse(first, delta(content="Hello"), delta(content=" there."))
+    shown: list[str] = []
+    result = make_client(stream_response(body)).chat(
+        [], model="Qwen3.5-4B-NPU", on_text=shown.append, options=options
+    )
+    assert shown == ["Hello", " there."]
+    assert result.content == "Hello there."
+
+
+def test_options_join_the_request_without_replacing_its_own_fields() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, content=sse(delta(content="ok"), "[DONE]"))
+
+    make_client(handler).chat(
+        [], model="m", options={"top_p": 0.9, "stop": ["\n"], "stream": False}
+    )
+    assert (seen["top_p"], seen["stop"], seen["stream"]) == (0.9, ["\n"], True)
+
+
+def test_on_event_sees_each_chunk_and_can_stop_the_reply() -> None:
+    body = sse(delta(content="one"), delta(content="two"), delta(content="three"))
+    seen: list[int] = []
+    make_client(stream_response(body)).chat(
+        [], model="m", on_event=lambda: seen.append(1)
+    )
+    assert len(seen) == 3
+
+    shown: list[str] = []
+
+    def stop_at_two() -> None:
+        if shown:
+            raise ConnectionError("the reader left")
+
+    with pytest.raises(ConnectionError):
+        make_client(stream_response(body)).chat(
+            [], model="m", on_text=shown.append, on_event=stop_at_two
+        )
+    assert shown == ["one"]
 
 
 # -- gpt-oss: OpenAI's Harmony format as plain text ---------------------------------

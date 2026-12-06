@@ -34,6 +34,7 @@ machine unless you ask it to fetch a URL.
     uv run hearth                      # interactive
     uv run hearth -p "summarize README.md"   # one prompt, then exit
     ```
+   To use the model from VS Code's chat instead, see [In VS Code](#in-vs-code).
 
 ## Using it
 
@@ -125,6 +126,52 @@ benchmark yourself with `uv run hearth-bench` (`--list` shows the tasks, `-m`
 picks models, `--report` compares saved runs), and switch models with
 `/model`.
 
+### In VS Code
+
+`hearth serve` offers the model to any editor that speaks OpenAI's Chat
+Completions API. It sits between the editor and Lemonade and cleans up the NPU
+stream (see [Notes on the NPU](#notes-on-the-npu)), so the editor gets plain
+text, thinking kept apart as `reasoning_content`, and structured tool calls.
+
+```bash
+uv run hearth serve      # prints the URL to give the editor
+```
+
+To add it to VS Code's chat, which needs no GitHub sign-in or Copilot plan:
+
+1. Run **Chat: Manage Language Models** from the Command Palette.
+2. Choose **Add Models**, then **Custom Endpoint**. Enter a group name, a
+   display name and any API key (it is not checked), and pick the **Chat
+   Completions** API type.
+3. In the `chatLanguageModels.json` that opens, make the model entry look like
+   this and save:
+    ```json
+    {
+      "id": "Qwen3.5-4B-NPU",
+      "name": "Qwen3.5 4B (NPU)",
+      "url": "http://localhost:13315/v1/chat/completions",
+      "toolCalling": true,
+      "vision": false,
+      "maxInputTokens": 30720,
+      "maxOutputTokens": 2048
+    }
+    ```
+4. Pick the model in the chat's model picker.
+
+`id` is the Lemonade model name. The two token limits must add up to no more
+than the model's context window; 30720 + 2048 is the 32,768 Hearth assumes when
+Lemonade does not report one. A request that sets no temperature or token limit
+gets `HEARTH_TEMPERATURE` and `HEARTH_MAX_TOKENS`.
+
+The editor runs its own agent loop and tools, so Hearth's tools, permissions,
+memory and nudges are not used, and the benchmark results above do not carry
+over. Expect plain chat to work better than agent work: an editor's prompt and
+tool list are much larger than Hearth's, and the NPU reads them at a few hundred
+tokens a second.
+
+`--port` and `--host` change where it listens (default `127.0.0.1:13315`). It
+checks no API key, so anything that can reach that address can use the model.
+
 ## Project structure
 
 ```
@@ -132,6 +179,7 @@ src/hearth/
 ├── cli.py           # terminal interface, slash commands, --doctor
 ├── agent.py         # agent loop, context trimming, nudges
 ├── llm.py           # Lemonade streaming client and NPU stream fixes
+├── serve.py         # hearth serve: OpenAI-compatible server for editors
 ├── tools.py         # bash, files, glob, grep, web_fetch, todos, memory
 ├── permissions.py   # ask / auto / readonly policy
 ├── prompt.py        # system prompt, project instructions, memory

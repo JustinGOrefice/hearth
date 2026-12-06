@@ -12,7 +12,10 @@ smooths over:
   Most write JSON inside ``<tool_call>``; Qwen3.5 writes XML-style
   ``<function=name><parameter=key>value</parameter></function>``.
 * Reasoning models such as Qwen3.5 stream their thinking as ordinary content
-  ending in ``</think>``; that part is moved to ``reasoning``.
+  ending in ``</think>``; that part is moved to ``reasoning``, and goes to
+  ``on_reasoning`` as it streams (see ``ThinkingFilter``). Thinking that never
+  reaches ``</think>`` is the whole reply: it streams as thinking, and is the
+  ``content`` of the result.
 * gpt-oss writes OpenAI's Harmony format as plain text: ``<|channel|>analysis``
   for thinking, ``<|channel|>commentary to=functions.NAME ... <|message|>{json}``
   for a tool call and ``<|channel|>final`` for the answer. The NPU server also
@@ -37,6 +40,7 @@ from typing import Any
 import httpx
 
 TextCallback = Callable[[str], None]
+EventCallback = Callable[[], None]
 
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
@@ -45,6 +49,7 @@ _XML_FUNCTION = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.DOT
 _XML_PARAMETER = re.compile(
     r"<parameter=([^>\s]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL
 )
+THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 HARMONY_MESSAGE = "<|message|>"
 # One Harmony message: a header (channel, recipient), then its body, which ends
@@ -231,6 +236,16 @@ def is_harmony_model(model: str) -> bool:
     return model.lower().startswith("gpt-oss")
 
 
+def thinks_first(model: str) -> bool:
+    """True for models whose replies open with thinking and no ``<think>`` tag.
+
+    Seen from Qwen3.5 on the NPU backend, which leaves the thinking in the
+    content.
+    """
+    name = model.lower()
+    return name.startswith("qwen3.5") and name.endswith("-npu")
+
+
 def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Rewrite tool calls and results as plain messages, for Harmony models.
 
@@ -267,10 +282,14 @@ def flatten_tool_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def split_thinking(text: str) -> tuple[str, str]:
-    """Split ``thinking</think>answer`` into (thinking, answer)."""
+    """Split ``thinking</think>answer`` into (thinking, answer).
+
+    The first ``</think>`` ends the thinking, so that one further on, in the
+    answer or in a tool call's arguments, stays where it is.
+    """
     if THINK_CLOSE not in text:
         return "", text
-    thinking, _, answer = text.rpartition(THINK_CLOSE)
+    thinking, _, answer = text.partition(THINK_CLOSE)
     return thinking.replace("<think>", "").strip(), answer
 
 
@@ -350,6 +369,52 @@ class ToolCallTextFilter:
         self._buffer = ""
         self._inside = False
         return text
+
+
+class ThinkingFilter:
+    """Splits a streamed reply into thinking and answer.
+
+    Thinking runs from a ``<think>`` that starts the reply to the first
+    ``</think>``. With ``opened`` the reply is thinking from its first
+    character, as it is when the chat template has already written the opening
+    tag. Text that might be part of a tag is held back until it can be decided.
+    """
+
+    def __init__(self, opened: bool = False) -> None:
+        self._opened = opened
+        self._held = ""
+        self._thinking: bool | None = None  # None until the start is decided
+
+    def feed(self, text: str) -> tuple[str, str]:
+        """Returns the (thinking, answer) text that can be shown now."""
+        if self._thinking is False:
+            return "", text
+        self._held += text
+        if self._thinking is None:
+            start = self._held.lstrip()
+            if start.startswith(THINK_OPEN):
+                self._thinking, self._held = True, start[len(THINK_OPEN) :]
+            elif THINK_OPEN.startswith(start):
+                return "", ""  # nothing yet, or what may become the tag
+            elif self._opened:
+                self._thinking = True
+            else:
+                self._thinking, answer, self._held = False, self._held, ""
+                return "", answer
+        thinking, tag, answer = self._held.partition(THINK_CLOSE)
+        if tag:
+            self._thinking, self._held = False, ""
+            return thinking, answer
+        keep = _partial_suffix(self._held, THINK_CLOSE)
+        thinking = self._held[: len(self._held) - keep]
+        self._held = self._held[len(self._held) - keep :]
+        return thinking, ""
+
+    def flush(self) -> tuple[str, str]:
+        """The (thinking, answer) text still held back when the stream ends."""
+        held, self._held = self._held, ""
+        thinking = self._opened if self._thinking is None else self._thinking
+        return (held, "") if thinking else ("", held)
 
 
 class HarmonyTextFilter:
@@ -474,10 +539,21 @@ class LemonadeClient:
         on_text: TextCallback | None = None,
         on_reasoning: TextCallback | None = None,
         repair_final_chunk: bool = False,
+        options: dict[str, Any] | None = None,
+        on_event: EventCallback | None = None,
     ) -> Completion:
-        """Stream one completion, calling on_text with visible text as it arrives."""
+        """Stream one completion, calling on_text with visible text as it arrives.
+
+        options holds more request fields, such as ``top_p`` or ``stop``.
+        on_event is called as each chunk arrives; an exception it raises stops
+        the reply, and closing the stream stops Lemonade generating.
+        """
         harmony = is_harmony_model(model)
+        options = options or {}
+        # Lemonade turns thinking off with enable_thinking, or thinking, false.
+        thinking = options.get("enable_thinking", options.get("thinking"))
         body: dict[str, Any] = {
+            **options,
             "model": model,
             "messages": flatten_tool_history(messages) if harmony else messages,
             "max_tokens": max_tokens,
@@ -496,11 +572,12 @@ class LemonadeClient:
                     )
                 lines = self._debug_lines(response.iter_lines())
                 return _collect_stream(
-                    _sse_events(lines),
+                    _sse_events(lines, on_event),
                     on_text,
                     on_reasoning,
                     repair_final_chunk,
                     harmony=harmony,
+                    thinks_first=thinks_first(model) and thinking is not False,
                 )
         except httpx.HTTPError as exc:
             raise LemonadeError(f"Lost connection to Lemonade: {exc}") from exc
@@ -520,10 +597,14 @@ class LemonadeClient:
             yield line
 
 
-def _sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
+def _sse_events(
+    lines: Iterator[str], on_event: EventCallback | None = None
+) -> Iterator[dict[str, Any]]:
     for line in lines:
         if not line.startswith("data:"):
             continue
+        if on_event:
+            on_event()
         payload = line[5:].strip()
         if payload == "[DONE]":
             return
@@ -543,6 +624,7 @@ def _collect_stream(
     on_reasoning: TextCallback | None,
     repair_final_chunk: bool = False,
     harmony: bool = False,
+    thinks_first: bool = False,
 ) -> Completion:
     content: list[str] = []
     reasoning: list[str] = []
@@ -550,7 +632,18 @@ def _collect_stream(
     finish_reason: str | None = None
     usage: dict[str, Any] = {}
     text_filter: ToolCallTextFilter | HarmonyTextFilter | None = None
+    thinking_filter: ThinkingFilter | None = None
     checked = {"content": 0, "reasoning": 0}
+
+    def show(thinking: str, answer: str) -> None:
+        if thinking and on_reasoning:
+            on_reasoning(thinking)
+        if answer and on_text:
+            on_text(answer)
+
+    def feed(visible: str) -> None:
+        """Show text the first filter let through: as thinking, or as answer."""
+        show(*(thinking_filter.feed(visible) if thinking_filter else ("", visible)))
 
     def cut_loop(parts: list[str], name: str) -> bool:
         """Trim a looping tail from parts; True when there was one."""
@@ -590,9 +683,13 @@ def _collect_stream(
                     text_filter = (
                         HarmonyTextFilter() if harmony else ToolCallTextFilter()
                     )
-                visible = text_filter.feed(text)
-                if visible and on_text:
-                    on_text(visible)
+                    if not harmony:
+                        # A server that sent reasoning_content has already
+                        # taken the thinking out of the content.
+                        thinking_filter = ThinkingFilter(
+                            opened=thinks_first and not reasoning
+                        )
+                feed(text_filter.feed(text))
             if cut_loop(content, "content") or cut_loop(reasoning, "reasoning"):
                 finish_reason = REPETITION
                 break
@@ -614,8 +711,10 @@ def _collect_stream(
         if finish_reason == REPETITION:
             break  # closing the stream stops Lemonade generating
 
-    if text_filter and (rest := text_filter.flush()) and on_text:
-        on_text(rest)
+    if text_filter:
+        feed(text_filter.flush())
+    if thinking_filter:
+        show(*thinking_filter.flush())
 
     thinking, text = split_thinking("".join(content))
     harmony_calls: list[ToolCall] = []

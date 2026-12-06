@@ -1,4 +1,4 @@
-"""Terminal interface: an interactive chat, or one prompt with -p."""
+"""Terminal interface: an interactive chat, one prompt with -p, or `serve`."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .config import (
 )
 from .llm import LemonadeClient, LemonadeError
 from .permissions import PermissionPolicy
+from .serve import SERVE_HOST, SERVE_PORT, ProxyServer
 from .tools import Tool, format_todos
 
 HELP = """\
@@ -147,6 +148,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         prog="hearth",
         description="A personal assistant that runs locally on your NPU through Lemonade.",
     )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["serve"],
+        help="serve: offer the model to editors as an OpenAI-compatible server",
+    )
     parser.add_argument("-p", "--prompt", help="answer one prompt and exit")
     parser.add_argument("-m", "--model", help="Lemonade model name")
     parser.add_argument(
@@ -156,6 +163,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, help="working directory for tools")
     parser.add_argument(
         "--doctor", action="store_true", help="check the setup and exit"
+    )
+    parser.add_argument(
+        "--host", default=SERVE_HOST, help="with serve: address to listen on"
+    )
+    parser.add_argument(
+        "--port", type=int, default=SERVE_PORT, help="with serve: port to listen on"
     )
     parser.add_argument("--version", action="version", version=f"hearth {__version__}")
     return parser.parse_args(argv)
@@ -221,6 +234,38 @@ def doctor(
             f"`lemonade pull {settings.model}`, or pick one with --model."
         )
         return 1
+
+
+def serve(
+    settings: Settings,
+    ui: TerminalUI,
+    host: str = SERVE_HOST,
+    port: int = SERVE_PORT,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    """Run the OpenAI-compatible server until Ctrl-C."""
+    try:
+        client = connect(settings, transport)
+    except LemonadeError as exc:
+        ui.error(str(exc))
+        return 1
+    with client:
+        try:
+            server = ProxyServer((host, port), client, settings, log=ui.info)
+        except OSError as exc:
+            ui.error(f"Cannot listen on {host}:{port}: {exc.strerror or exc}")
+            return 1
+        with server:
+            ui.info(
+                f"Hearth {__version__} · serving Lemonade at {client.base_url}\n"
+                f"Chat Completions URL: {server.url}/chat/completions\n"
+                f"Default model: {settings.model} · Ctrl-C to stop"
+            )
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                ui.info("")
+    return 0
 
 
 def handle_command(
@@ -342,6 +387,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.doctor:
         return doctor(settings, ui)
+    if args.command == "serve":
+        return serve(settings, ui, args.host, args.port)
     try:
         client = connect(settings)
     except LemonadeError as exc:
